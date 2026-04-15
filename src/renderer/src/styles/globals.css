@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-jarvis-bg-base text-jarvis-text font-sans;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::-webkit-scrollbar {
+    width: 4px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-jarvis-bg-surface;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-jarvis-bg-border rounded-full;
+  }
+}
