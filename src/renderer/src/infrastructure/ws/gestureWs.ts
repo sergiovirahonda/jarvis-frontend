@@ -23,6 +23,7 @@ export interface GestureEvent {
   left_y: number
   right_x: number
   right_y: number
+  zoom_ratio: number
 }
 
 export interface GestureStatus {

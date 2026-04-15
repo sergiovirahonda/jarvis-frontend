@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react'
-import * as d3 from 'd3'
+import { useEffect, useRef, useCallback, useMemo } from 'react'
+import ForceGraph3D, { ForceGraphMethods } from 'react-force-graph-3d'
+import * as THREE from 'three'
 import { GraphNode, GraphEdge } from '@renderer/infrastructure/api/knowledgeApi'
 import { GestureEvent } from '@renderer/infrastructure/ws/gestureWs'
 
@@ -12,27 +13,20 @@ interface KnowledgeGraphProps {
 }
 
 const SOURCE_COLORS: Record<string, string> = {
-  conversation: '#00FF88',
-  web_search: '#FFB800',
-  manual_note: '#7C5CFC',
-  engineering_prompt: '#FF3B30'
+  conversation:        '#00FF88',
+  web_search:          '#FFB800',
+  manual_note:         '#7C5CFC',
+  engineering_prompt:  '#FF3B30',
 }
 
 const PROJECT_PALETTE = [
   '#7C5CFC', '#00FF88', '#FFB800', '#FF3B30',
-  '#00D4FF', '#FF6B6B', '#4ECDC4', '#A8E6CF'
+  '#00D4FF', '#FF6B6B', '#4ECDC4', '#A8E6CF',
 ]
 
-interface D3Node extends d3.SimulationNodeDatum {
-  id: string
-  content: string
-  source: string
-  project_id: string | null
-  project_name: string | null
-}
-
-interface D3Link extends d3.SimulationLinkDatum<D3Node> {
-  similarity: number
+interface GraphData {
+  nodes: { id: string; name: string; color: string; val: number; original: GraphNode }[]
+  links: { source: string; target: string; similarity: number }[]
 }
 
 export default function KnowledgeGraph({
@@ -40,215 +34,147 @@ export default function KnowledgeGraph({
   edges,
   onNodeClick,
   gestureEvent,
-  isGestureMode
+  isGestureMode,
 }: Readonly<KnowledgeGraphProps>) {
-  const svgRef = useRef<SVGSVGElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
-  const zoomRef = useRef<d3.ZoomBehavior<SVGSVGElement, unknown> | null>(null)
-  const zoomTransformRef = useRef({ k: 1, x: 0, y: 0 })
-  const d3NodesRef = useRef<D3Node[]>([])
+  const fgRef = useRef<ForceGraphMethods | undefined>(undefined)
+  const baselineScaleRef = useRef<number | null>(null)
   const lastMovementTimeRef = useRef<number>(Date.now())
   const lastHandPosRef = useRef({ x: 0.5, y: 0.5 })
-  const [tooltip, setTooltip] = useState<{
-    x: number
-    y: number
-    node: GraphNode
-  } | null>(null)
 
-  useEffect(() => {
-    if (!svgRef.current || !containerRef.current || nodes.length === 0) return
-
-    const container = containerRef.current
-    const width = container.clientWidth
-    const height = container.clientHeight
-
-    d3.select(svgRef.current).selectAll('*').remove()
-
-    const svg = d3
-      .select(svgRef.current)
-      .attr('width', width)
-      .attr('height', height)
-
-    const g = svg.append('g')
-    const zoom = d3.zoom<SVGSVGElement, unknown>()
-      .scaleExtent([0.2, 4])
-      .on('zoom', (event) => {
-        g.attr('transform', event.transform)
-        zoomTransformRef.current = {
-          k: event.transform.k,
-          x: event.transform.x,
-          y: event.transform.y
-        }
-      })
-    svg.call(zoom as any)
-    zoomRef.current = zoom
-
+  // Build project color map
+  const projectColorMap = useMemo(() => {
     const projectIds = [...new Set(nodes.map((n) => n.project_id).filter(Boolean))]
-    const projectColorMap = new Map<string, string>()
+    const map = new Map<string, string>()
     projectIds.forEach((pid, i) => {
-      if (pid) projectColorMap.set(pid, PROJECT_PALETTE[i % PROJECT_PALETTE.length])
+      if (pid) map.set(pid, PROJECT_PALETTE[i % PROJECT_PALETTE.length])
     })
+    return map
+  }, [nodes])
 
-    d3NodesRef.current = nodes.map((n) => ({ ...n }))
-    const d3Nodes = d3NodesRef.current
-    const nodeById = new Map(d3Nodes.map((n) => [n.id, n]))
-    const d3Links = edges.reduce<D3Link[]>((acc, e) => {
-      const source = nodeById.get(e.source)
-      const target = nodeById.get(e.target)
-      if (!source || !target) return acc
-      acc.push({
-        source,
-        target,
-        similarity: e.similarity
-      })
-      return acc
-    }, [])
+  // Build graph data
+  const graphData = useMemo<GraphData>(() => ({
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      name: n.content.slice(0, 60),
+      color: n.project_id
+        ? projectColorMap.get(n.project_id) ?? SOURCE_COLORS[n.source] ?? '#7C5CFC'
+        : SOURCE_COLORS[n.source] ?? '#7C5CFC',
+      val: 1,
+      original: n,
+    })),
+    links: edges.map((e) => ({
+      source: e.source,
+      target: e.target,
+      similarity: e.similarity,
+    })),
+  }), [nodes, edges, projectColorMap])
 
-    const simulation = d3
-      .forceSimulation<D3Node>(d3Nodes)
-      .force(
-        'link',
-        d3.forceLink<D3Node, D3Link>(d3Links)
-          .id((d) => d.id)
-          .distance((d) => 120 - d.similarity * 60)
-          .strength(0.6)
-      )
-      .force('charge', d3.forceManyBody().strength(-180))
-      .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collision', d3.forceCollide(28))
+  // Custom 3D node — glowing sphere with halo
+  const nodeThreeObject = useCallback((node: any) => {
+    const group = new THREE.Group()
 
-    const link = g
-      .append('g')
-      .selectAll('line')
-      .data(d3Links)
-      .join('line')
-      .attr('stroke', '#1E1E35')
-      .attr('stroke-width', (d) => d.similarity * 2.5)
-      .attr('stroke-opacity', (d) => 0.3 + d.similarity * 0.4)
-
-    const node = g
-      .append('g')
-      .selectAll('g')
-      .data(d3Nodes)
-      .join('g')
-      .attr('cursor', 'pointer')
-      .call(
-        d3.drag<SVGGElement, D3Node>()
-          .on('start', (event, d) => {
-            // Don't restart simulation — nodes lock after 'end' event fires
-            d.fx = d.x
-            d.fy = d.y
-          })
-          .on('drag', (event, d) => {
-            d.fx = event.x
-            d.fy = event.y
-          })
-          .on('end', (event, d) => {
-            if (!event.active) simulation.alphaTarget(0)
-            if (d.fx !== undefined && d.fy !== undefined) return
-            d.fx = null
-            d.fy = null
-          }) as any
-      )
-
-    node
-      .append('circle')
-      .attr('r', 14)
-      .attr('fill', (d) =>
-        d.project_id
-          ? projectColorMap.get(d.project_id) ?? SOURCE_COLORS[d.source] ?? '#7C5CFC'
-          : SOURCE_COLORS[d.source] ?? '#7C5CFC'
-      )
-      .attr('fill-opacity', 0.15)
-      .attr('stroke', (d) =>
-        d.project_id
-          ? projectColorMap.get(d.project_id) ?? SOURCE_COLORS[d.source] ?? '#7C5CFC'
-          : SOURCE_COLORS[d.source] ?? '#7C5CFC'
-      )
-      .attr('stroke-width', 1.5)
-
-    node
-      .append('circle')
-      .attr('r', 4)
-      .attr('fill', (d) => SOURCE_COLORS[d.source] ?? '#7C5CFC')
-      .attr('fill-opacity', 0.9)
-
-    node
-      .append('text')
-      .text((d) => d.content.slice(0, 24) + (d.content.length > 24 ? '…' : ''))
-      .attr('x', 18)
-      .attr('y', 4)
-      .attr('font-size', '10px')
-      .attr('font-family', 'JetBrains Mono, monospace')
-      .attr('fill', '#6B6B8A')
-      .attr('pointer-events', 'none')
-
-    node
-      .on('mouseenter', function (event, d) {
-        d3.select(this).select('circle').attr('fill-opacity', 0.35)
-        const containerRect = containerRef.current?.getBoundingClientRect()
-        const original = nodes.find((n) => n.id === d.id)
-        if (!containerRect || !original) return
-        setTooltip({
-          x: event.clientX - containerRect.left,
-          y: event.clientY - containerRect.top,
-          node: original
-        })
-      })
-      .on('mouseleave', function () {
-        d3.select(this).select('circle').attr('fill-opacity', 0.15)
-        setTooltip(null)
-      })
-      .on('click', (_, d) => {
-        const original = nodes.find((n) => n.id === d.id)
-        if (original) onNodeClick(original)
-      })
-
-    simulation.on('tick', () => {
-      link
-        .attr('x1', (d) => (d.source as D3Node).x ?? 0)
-        .attr('y1', (d) => (d.source as D3Node).y ?? 0)
-        .attr('x2', (d) => (d.target as D3Node).x ?? 0)
-        .attr('y2', (d) => (d.target as D3Node).y ?? 0)
-
-      node.attr('transform', (d) => `translate(${d.x ?? 0},${d.y ?? 0})`)
+    // Core sphere
+    const sphereGeo = new THREE.SphereGeometry(4, 16, 16)
+    const sphereMat = new THREE.MeshLambertMaterial({
+      color: node.color,
+      transparent: true,
+      opacity: 0.9,
     })
+    const sphere = new THREE.Mesh(sphereGeo, sphereMat)
+    group.add(sphere)
 
-    simulation.on('end', () => {
-      d3NodesRef.current.forEach((node) => {
-        node.fx = node.x
-        node.fy = node.y
-      })
+    // Outer glow shell
+    const glowGeo = new THREE.SphereGeometry(6, 16, 16)
+    const glowMat = new THREE.MeshLambertMaterial({
+      color: node.color,
+      transparent: true,
+      opacity: 0.15,
+      side: THREE.BackSide,
     })
+    const glow = new THREE.Mesh(glowGeo, glowMat)
+    group.add(glow)
 
-    return () => {
-      simulation.stop()
-    }
-  }, [nodes, edges])
+    // Floating label
+    const canvas = document.createElement('canvas')
+    canvas.width = 256
+    canvas.height = 64
+    const ctx = canvas.getContext('2d')!
+    ctx.fillStyle = 'rgba(0,0,0,0)'
+    ctx.fillRect(0, 0, 256, 64)
+    ctx.font = '500 11px JetBrains Mono, monospace'
+    ctx.fillStyle = '#6B6B8A'
+    ctx.fillText(node.name.slice(0, 28) + (node.name.length > 28 ? '…' : ''), 8, 36)
 
+    const texture = new THREE.CanvasTexture(canvas)
+    const labelGeo = new THREE.PlaneGeometry(24, 6)
+    const labelMat = new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      depthWrite: false,
+    })
+    const label = new THREE.Mesh(labelGeo, labelMat)
+    label.position.set(14, 0, 0)
+    group.add(label)
+
+    return group
+  }, [])
+
+  // Custom link appearance
+  const linkColor = useCallback((link: any) => {
+    const opacity = Math.round((0.2 + link.similarity * 0.4) * 255)
+      .toString(16)
+      .padStart(2, '0')
+    return `#1E1E35${opacity}`
+  }, [])
+
+  const linkWidth = useCallback((link: any) => link.similarity * 1.5, [])
+
+  // Node click handler
+  const handleNodeClick = useCallback((node: any) => {
+    onNodeClick(node.original)
+
+    // Fly camera to clicked node
+    const distance = 80
+    const distRatio = 1 + distance / Math.hypot(node.x || 1, node.y || 1, node.z || 1)
+    fgRef.current?.cameraPosition(
+      {
+        x: (node.x || 0) * distRatio,
+        y: (node.y || 0) * distRatio,
+        z: (node.z || 0) * distRatio,
+      },
+      node,
+      1000
+    )
+  }, [onNodeClick])
+
+  // Gesture handler
   useEffect(() => {
-    if (!gestureEvent || !svgRef.current || !zoomRef.current) return
-    const svg = d3.select(svgRef.current)
-    const zoom = zoomRef.current
-    const container = containerRef.current
-    if (!container) return
+    if (!gestureEvent || !fgRef.current) return
 
-    const w = container.clientWidth
-    const h = container.clientHeight
-    const t = zoomTransformRef.current
-
-    // Two-hand zoom
-    if (gestureEvent.gesture === 'spread') {
-      const scaleFactor = 1 + gestureEvent.magnitude * 0.05
-      svg.call(zoom.scaleBy as any, scaleFactor)
+    // Reset two-hand baseline when not zooming
+    if (gestureEvent.gesture !== 'spread' && gestureEvent.gesture !== 'pinch') {
+      baselineScaleRef.current = null
     }
 
-    if (gestureEvent.gesture === 'pinch') {
-      const scaleFactor = 1 - gestureEvent.magnitude * 0.05
-      svg.call(zoom.scaleBy as any, Math.max(scaleFactor, 0.1))
+    // Two-hand zoom — move camera closer/further
+    if (gestureEvent.gesture === 'spread' || gestureEvent.gesture === 'pinch') {
+      const camera = fgRef.current.camera()
+      const currentDistance = Math.hypot(
+        camera.position.x,
+        camera.position.y,
+        camera.position.z
+      )
+      if (baselineScaleRef.current === null) {
+        baselineScaleRef.current = currentDistance
+      }
+      const targetDistance = baselineScaleRef.current / gestureEvent.zoom_ratio
+      const clampedDistance = Math.max(50, Math.min(2000, targetDistance))
+      const scale = clampedDistance / currentDistance
+      camera.position.multiplyScalar(scale)
+      camera.lookAt(0, 0, 0)
     }
 
-    // One-hand pan
+    // One-hand track — orbit camera
     if (gestureEvent.gesture === 'track') {
       const dx = Math.abs(gestureEvent.hand_x - lastHandPosRef.current.x)
       const dy = Math.abs(gestureEvent.hand_y - lastHandPosRef.current.y)
@@ -257,85 +183,112 @@ export default function KnowledgeGraph({
         lastHandPosRef.current = { x: gestureEvent.hand_x, y: gestureEvent.hand_y }
       }
 
-      const handPixelX = (1 - gestureEvent.hand_x) * w
-      const handPixelY = (1 - gestureEvent.hand_y) * h
+      // Map hand position to spherical camera orbit
+      const camera = fgRef.current.camera()
+      const radius = Math.hypot(camera.position.x, camera.position.y, camera.position.z)
 
-      const targetTranslateX = w / 2 - handPixelX * t.k
-      const targetTranslateY = h / 2 - handPixelY * t.k
+      // hand_x: 0=left, 1=right → azimuth angle
+      // hand_y: 0=top, 1=bottom → elevation angle
+      const azimuth = gestureEvent.hand_x * Math.PI * 2.5
+      const elevation = -(gestureEvent.hand_y - 0.5) * Math.PI * 1.2
 
-      const newX = t.x + (targetTranslateX - t.x) * 0.12
-      const newY = t.y + (targetTranslateY - t.y) * 0.12
+      const x = radius * Math.cos(elevation) * Math.sin(azimuth)
+      const y = radius * Math.sin(elevation)
+      const z = radius * Math.cos(elevation) * Math.cos(azimuth)
 
-      const newTransform = d3.zoomIdentity
-        .translate(newX, newY)
-        .scale(t.k)
-
-      svg.call(zoom.transform as any, newTransform)
-      zoomTransformRef.current = { k: t.k, x: newX, y: newY }
+      // Smooth interpolation
+      camera.position.x += (x - camera.position.x) * 0.15
+      camera.position.y += (y - camera.position.y) * 0.15
+      camera.position.z += (z - camera.position.z) * 0.15
+      camera.lookAt(0, 0, 0)
     }
 
-    // Pinch select
+    // Pinch select — find nearest node to hand position
     if (gestureEvent.gesture === 'select') {
       const timeSinceMove = Date.now() - lastMovementTimeRef.current
       if (timeSinceMove < 300) return
 
+      // Project all nodes to screen space and find nearest to hand
+      const camera = fgRef.current.camera()
+      const renderer = fgRef.current.renderer()
+      const canvas = renderer.domElement
+      const w = canvas.clientWidth
+      const h = canvas.clientHeight
+
       const handPixelX = (1 - gestureEvent.hand_x) * w
       const handPixelY = gestureEvent.hand_y * h
-      const graphX = (handPixelX - t.x) / t.k
-      const graphY = (handPixelY - t.y) / t.k
 
       let closest: GraphNode | null = null
       let minDist = Infinity
-      d3NodesRef.current.forEach((n) => {
-        if (n.x == null || n.y == null) return
-        const dist = Math.hypot(n.x - graphX, n.y - graphY)
+
+      graphData.nodes.forEach((n: any) => {
+        if (!n.x || !n.y || !n.z) return
+        const vec = new THREE.Vector3(n.x, n.y, n.z)
+        vec.project(camera)
+        const screenX = (vec.x + 1) / 2 * w
+        const screenY = (-vec.y + 1) / 2 * h
+        const dist = Math.hypot(screenX - handPixelX, screenY - handPixelY)
         if (dist < minDist) {
           minDist = dist
-          closest = nodes.find((orig) => orig.id === n.id) ?? null
+          closest = n.original
         }
       })
+
       if (closest && minDist < 80) {
         onNodeClick(closest)
       }
     }
   }, [gestureEvent])
 
+  // Hand cursors overlay
+  const showCursors = isGestureMode &&
+    (gestureEvent?.gesture === 'track' || gestureEvent?.gesture === 'select')
+
   return (
-    <div ref={containerRef} className="relative w-full h-full">
-      <svg ref={svgRef} className="w-full h-full" />
-
-      {tooltip && (
-        <div
-          className="
-            absolute z-10 max-w-xs px-3 py-2 rounded-xl
-            bg-jarvis-bg-elevated border border-jarvis-bg-border
-            text-jarvis-text text-xs leading-relaxed
-            pointer-events-none shadow-lg
-          "
-          style={{
-            left: Math.min(tooltip.x + 16, (containerRef.current?.clientWidth ?? 500) - 240),
-            top: Math.max(tooltip.y - 40, 8)
-          }}
-        >
-          <div className="font-mono text-jarvis-accent text-xs mb-1">
-            {SOURCE_COLORS[tooltip.node.source] ? tooltip.node.source.replace('_', ' ') : 'node'}
-            {tooltip.node.project_name && (
-              <span className="text-jarvis-text-dim ml-2">· {tooltip.node.project_name}</span>
-            )}
+    <div className="relative w-full h-full bg-jarvis-bg-base">
+      <ForceGraph3D
+        ref={fgRef}
+        graphData={graphData}
+        backgroundColor="#08080E"
+        nodeThreeObject={nodeThreeObject}
+        nodeThreeObjectExtend={false}
+        linkColor={linkColor}
+        linkWidth={linkWidth}
+        linkOpacity={0.6}
+        onNodeClick={handleNodeClick}
+        nodeLabel={(node: any) => `
+          <div style="
+            background: #0E0E1A;
+            border: 1px solid #1E1E35;
+            border-radius: 8px;
+            padding: 8px 12px;
+            max-width: 280px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 11px;
+            color: #E8E8F0;
+            line-height: 1.5;
+          ">
+            <div style="color: ${node.color}; margin-bottom: 4px; font-size: 10px;">
+              ${node.original?.source?.replace('_', ' ') ?? ''}
+              ${node.original?.project_name ? '· ' + node.original.project_name : ''}
+            </div>
+            ${node.original?.content?.slice(0, 120) ?? ''}${(node.original?.content?.length ?? 0) > 120 ? '…' : ''}
           </div>
-          {tooltip.node.content.slice(0, 160)}
-          {tooltip.node.content.length > 160 && '…'}
-        </div>
-      )}
+        `}
+        enableNodeDrag={true}
+        enableNavigationControls={true}
+        showNavInfo={false}
+      />
 
-      {isGestureMode && (gestureEvent?.gesture === 'track' || gestureEvent?.gesture === 'select') && (
+      {/* Hand cursors */}
+      {showCursors && gestureEvent && (
         <>
           <div
             className="absolute w-8 h-8 pointer-events-none transition-all duration-75"
             style={{
-              left: `${gestureEvent ? gestureEvent.left_x * 100 : 50}%`,
-              top: `${gestureEvent ? gestureEvent.left_y * 100 : 50}%`,
-              transform: 'translate(-50%, -50%)'
+              left: `${gestureEvent.left_x * 100}%`,
+              top: `${gestureEvent.left_y * 100}%`,
+              transform: 'translate(-50%, -50%)',
             }}
           >
             <div className="w-full h-full rounded-full border-2 border-jarvis-accent bg-jarvis-accent/20 animate-pulse" />
@@ -343,9 +296,9 @@ export default function KnowledgeGraph({
           <div
             className="absolute w-8 h-8 pointer-events-none transition-all duration-75"
             style={{
-              left: `${gestureEvent ? gestureEvent.right_x * 100 : 50}%`,
-              top: `${gestureEvent ? gestureEvent.right_y * 100 : 50}%`,
-              transform: 'translate(-50%, -50%)'
+              left: `${gestureEvent.right_x * 100}%`,
+              top: `${gestureEvent.right_y * 100}%`,
+              transform: 'translate(-50%, -50%)',
             }}
           >
             <div className="w-full h-full rounded-full border-2 border-jarvis-green bg-jarvis-green/20 animate-pulse" />
@@ -353,13 +306,11 @@ export default function KnowledgeGraph({
         </>
       )}
 
-      <div className="absolute bottom-4 left-4 flex flex-col gap-1.5">
+      {/* Legend */}
+      <div className="absolute bottom-4 left-4 flex flex-col gap-1.5 z-10">
         {Object.entries(SOURCE_COLORS).map(([source, color]) => (
           <div key={source} className="flex items-center gap-2">
-            <span
-              className="w-2.5 h-2.5 rounded-full"
-              style={{ backgroundColor: color }}
-            />
+            <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: color }} />
             <span className="text-xs font-mono text-jarvis-text-dim">
               {source.replace('_', ' ')}
             </span>
